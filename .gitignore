@@ -1,0 +1,32 @@
+# Dependencias
+node_modules/
+npm-debug.log*
+yarn-error.log*
+
+# Variables de entorno
+.env
+.env
+!.env
+
+# Archivos sensibles / temporales
+tokens.json
+uploads/
+tmp/
+logs/
+*.log
+
+# Compilados / build
+dist/
+build/
+
+# Sistema
+.DS_Store
+Thumbs.db
+
+# IDE / Configs locales
+.vscode/
+.idea/
+*.swp
+
+# Otros
+coverage/

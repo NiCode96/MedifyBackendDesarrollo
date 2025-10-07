@@ -4,6 +4,8 @@ import { google } from 'googleapis';
 import { getAuthUrl, setTokensFromCode, ensureAuth, getOAuthClientForRefreshToken, getCalendar } from '../auth/google.js';
 import mysql from 'mysql2/promise';
 import jwt from 'jsonwebtoken';
+import Reservas from '../model/Reservas.js';
+import { enviarCorreoConfirmacion } from '../config/email-config.js';
 
 const {
   MYSQL_HOST,
@@ -77,22 +79,22 @@ router.get('/oauth2callback', async (req, res) => {
         picture: payload.picture
       },
       process.env.JWT_SECRET,
-      { expiresIn: '7d' }
+      { expiresIn: '365d' } // 1 año en lugar de 7 días
     );
 
-    // Setea cookie de sesión (HttpOnly) válida por 7 días
+    // Setea cookie de sesión (HttpOnly) válida por 1 año
     res.cookie('token', appJwt, {
       httpOnly: true,
       sameSite: 'lax',
       // secure: true, // habilitar en producción (HTTPS)
-      maxAge: 7 * 24 * 60 * 60 * 1000
+      maxAge: 365 * 24 * 60 * 60 * 1000 // 1 año
     });
     // DEV ONLY: cookie legible por el cliente para flujos que usan localStorage
     res.cookie('token_client', appJwt, {
       httpOnly: false,
       sameSite: 'lax',
       // secure: true, // habilitar en producción (HTTPS)
-      maxAge: 7 * 24 * 60 * 60 * 1000
+      maxAge: 365 * 24 * 60 * 60 * 1000 // 1 año
     });
 
     // Si vino un professionalId en state, persiste su refresh_token en BD
@@ -119,10 +121,178 @@ router.get('/oauth2callback', async (req, res) => {
   }
 });
 
+/** Verificar disponibilidad de horario */
+router.post('/events/check-availability', async (req, res) => {
+  try {
+    const { start, end, professionalId } = req.body;
+    
+    if (!start || !end) {
+      return res.status(400).json({ 
+        ok: false, 
+        error: 'Faltan campos requeridos: start, end' 
+      });
+    }
+
+    // Normalizar fechas
+    const startISO = typeof start === 'string' ? start : new Date(start).toISOString();
+    const endISO = typeof end === 'string' ? end : new Date(end).toISOString();
+
+    // Obtener autenticación
+    let auth;
+    if (professionalId) {
+      const db = await getDb();
+      const [rows] = await db.query('SELECT google_refresh_token FROM profesionales WHERE id=? LIMIT 1', [professionalId]);
+      if (!rows.length || !rows[0].google_refresh_token) {
+        return res.status(400).json({ 
+          ok: false, 
+          error: 'Profesional sin refresh_token. Autoriza primero /auth/google?professionalId=ID' 
+        });
+      }
+      auth = getOAuthClientForRefreshToken(rows[0].google_refresh_token);
+    } else {
+      auth = ensureAuth(); // modo single-user
+    }
+
+    const calendar = getCalendar(auth);
+
+    // Buscar eventos del día completo para verificar superposiciones
+    const fechaInicio = new Date(startISO);
+    const fechaInicioDelDia = new Date(fechaInicio.getFullYear(), fechaInicio.getMonth(), fechaInicio.getDate());
+    const fechaFinDelDia = new Date(fechaInicioDelDia);
+    fechaFinDelDia.setDate(fechaFinDelDia.getDate() + 1);
+
+    console.log('Verificando disponibilidad para:', {
+      rangoSolicitado: `${startISO} - ${endISO}`,
+      buscarEnRango: `${fechaInicioDelDia.toISOString()} - ${fechaFinDelDia.toISOString()}`
+    });
+
+    // Buscar todos los eventos del día
+    const response = await calendar.events.list({
+      calendarId: 'primary',
+      timeMin: fechaInicioDelDia.toISOString(),
+      timeMax: fechaFinDelDia.toISOString(),
+      singleEvents: true,
+      orderBy: 'startTime',
+    });
+
+    const todosLosEventos = response.data.items || [];
+    console.log(`Eventos encontrados en Google Calendar: ${todosLosEventos.length}`);
+
+    // TAMBIÉN VERIFICAR EN LA BASE DE DATOS
+    const reservas = new Reservas();
+    const fechaDB = fechaInicio.toISOString().split('T')[0]; // YYYY-MM-DD
+    const reservasBD = await reservas.selectReservasPorFecha(fechaDB);
+    console.log(`Eventos encontrados en Base de Datos: ${reservasBD.length}`);
+
+    // Combinar eventos de Google Calendar y Base de Datos
+    const todosLosConflictos = [];
+
+    // Filtrar eventos de Google Calendar que se superponen
+    const eventosGoogleConflicto = todosLosEventos.filter(evento => {
+      if (evento.status === 'cancelled') return false;
+      
+      const eventoInicio = new Date(evento.start?.dateTime || evento.start?.date);
+      const eventoFin = new Date(evento.end?.dateTime || evento.end?.date);
+      const nuevoInicio = new Date(startISO);
+      const nuevoFin = new Date(endISO);
+
+      const haySuperposicion = (nuevoInicio < eventoFin && nuevoFin > eventoInicio);
+      
+      if (haySuperposicion) {
+        console.log('Conflicto en Google Calendar:', {
+          eventoExistente: {
+            titulo: evento.summary,
+            inicio: eventoInicio.toISOString(),
+            fin: eventoFin.toISOString()
+          },
+          eventoNuevo: {
+            inicio: nuevoInicio.toISOString(),
+            fin: nuevoFin.toISOString()
+          }
+        });
+      }
+
+      return haySuperposicion;
+    });
+
+    // Filtrar eventos de Base de Datos que se superponen
+    const eventosBDConflicto = reservasBD.filter(reserva => {
+      if (reserva.status === 'cancelada') return false;
+      
+      // Combinar fecha y hora de la reserva
+      const fechaHoraReserva = `${reserva.fecha.toISOString().split('T')[0]}T${reserva.hora}`;
+      const eventoInicio = new Date(fechaHoraReserva);
+      // Asumir 45 minutos de duración si no hay hora de fin
+      const eventoFin = new Date(eventoInicio.getTime() + 45 * 60 * 1000);
+      
+      const nuevoInicio = new Date(startISO);
+      const nuevoFin = new Date(endISO);
+
+      const haySuperposicion = (nuevoInicio < eventoFin && nuevoFin > eventoInicio);
+      
+      if (haySuperposicion) {
+        console.log('Conflicto en Base de Datos:', {
+          eventoExistente: {
+            titulo: reserva.nombre,
+            inicio: eventoInicio.toISOString(),
+            fin: eventoFin.toISOString()
+          },
+          eventoNuevo: {
+            inicio: nuevoInicio.toISOString(),
+            fin: nuevoFin.toISOString()
+          }
+        });
+      }
+
+      return haySuperposicion;
+    });
+
+    // Combinar conflictos de ambas fuentes
+    const eventosConflicto = [
+      ...eventosGoogleConflicto,
+      ...eventosBDConflicto.map(reserva => ({
+        // Convertir formato de BD a formato de Google Calendar para consistencia
+        summary: reserva.nombre,
+        start: { dateTime: `${reserva.fecha.toISOString().split('T')[0]}T${reserva.hora}` },
+        end: { dateTime: new Date(new Date(`${reserva.fecha.toISOString().split('T')[0]}T${reserva.hora}`).getTime() + 45 * 60 * 1000).toISOString() },
+        source: 'database'
+      }))
+    ];
+
+    const disponible = eventosConflicto.length === 0;
+
+    console.log(`Resultado: ${disponible ? 'DISPONIBLE' : 'CONFLICTO'} - ${eventosConflicto.length} conflictos encontrados`);
+
+    res.json({
+      ok: true,
+      disponible,
+      conflictos: eventosConflicto,
+      message: disponible 
+        ? 'Horario disponible' 
+        : `${eventosConflicto.length} conflicto(s) encontrado(s)`
+    });
+
+  } catch (error) {
+    console.error('Error al verificar disponibilidad:', error);
+    
+    if (isInvalidGrant(error)) {
+      return res.status(401).json({ 
+        ok: false, 
+        error: 'Token expirado. Re-autoriza en /auth/google' 
+      });
+    }
+
+    res.status(500).json({ 
+      ok: false, 
+      error: 'Error interno del servidor al verificar disponibilidad' 
+    });
+  }
+});
+
 /** 3) Crear evento */
 router.post('/events', async (req, res) => {
   try {
-    const { summary, description, start, end, location, attendees, professionalId } = req.body;
+    const { summary, description, start, end, location, attendees, professionalId, rutPaciente, telefonoPaciente } = req.body;
     if (!summary || !start || !end) {
       return res.status(400).json({ ok: false, error: 'Faltan campos: summary, start, end' });
     }
@@ -175,6 +345,64 @@ router.post('/events', async (req, res) => {
     const meetLink = data?.hangoutLink
       || data?.conferenceData?.entryPoints?.find(ep => ep.entryPointType === 'video')?.uri
       || null;
+
+    // GUARDAR TAMBIÉN EN LA BASE DE DATOS
+    try {
+      console.log('Iniciando guardado en base de datos...');
+      const reservas = new Reservas();
+      
+      // Extraer datos para la base de datos
+      const fechaDB = new Date(startISO).toISOString().split('T')[0]; // YYYY-MM-DD
+      const horaDB = new Date(startISO).toTimeString().split(' ')[0]; // HH:MM:SS
+      
+      // Extraer email del primer attendee si existe
+      const emailAsistente = attendeesArr.length > 0 ? attendeesArr[0].email : '';
+      
+      const datosReserva = {
+        nombre: summary,
+        rut: rutPaciente || '', // Usar el RUT del formulario si existe
+        telefono: telefonoPaciente || '', // Usar el teléfono del formulario si existe
+        email: emailAsistente,
+        fecha: fechaDB,
+        hora: horaDB,
+        event_id: data.id, // ID del evento de Google Calendar
+        status: 'confirmada'
+      };
+      
+      console.log('💾 Datos a guardar en BD:', JSON.stringify(datosReserva, null, 2));
+      const reservaId = await reservas.insertarReserva(datosReserva);
+      console.log('Evento guardado en BD con ID:', reservaId);
+      
+      // Enviar correo de confirmación
+      if (emailAsistente && emailAsistente.includes('@')) {
+        try {
+          console.log('Enviando correo de confirmación a:', emailAsistente);
+          const resultadoCorreo = await enviarCorreoConfirmacion({
+            nombre: summary,
+            email: emailAsistente,
+            fecha: fechaDB,
+            hora: horaDB,
+            meetLink: meetLink
+          });
+          
+          if (resultadoCorreo.success) {
+            console.log('Correo de confirmación enviado exitosamente');
+          } else {
+            console.error('Error enviando correo:', resultadoCorreo.error);
+          }
+        } catch (emailError) {
+          console.error('Error detallado enviando correo:', emailError);
+          // No fallamos la respuesta - el evento ya se creó y guardó
+        }
+      } else {
+        console.log('⚠️  No se envió correo - email no válido:', emailAsistente);
+      }
+      
+    } catch (dbError) {
+      console.error('Error detallado al guardar en base de datos:', dbError);
+      console.error('Stack trace:', dbError.stack);
+      // No fallamos la respuesta - el evento ya se creó en Google Calendar
+    }
 
     res.json({ ok: true, event: data, meetLink });
   } catch (e) {
